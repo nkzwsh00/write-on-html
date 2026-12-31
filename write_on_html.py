@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import urlopen
 
@@ -260,13 +261,20 @@ class Handler(BaseHTTPRequestHandler):
         self.state(page)
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer looks up its own host name here, which can take many seconds. We do not need it.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def make_server(page, port, network="local", tries=1):
     net = Network(network)
     handler = type("PageHandler", (Handler,), {"root": page.parent, "served": set(), "network": net,
                                                "last_seen": time.monotonic()})
     for candidate in range(port, port + tries):
         try:
-            return ThreadingHTTPServer((net.ip, candidate), handler)
+            return Server((net.ip, candidate), handler)
         except OSError as error:
             last = error
     raise SystemExit(f"cannot open a port: {last}")

@@ -145,6 +145,10 @@ class ServerTest(unittest.TestCase):
                 with self.subTest(bad), self.assertRaises(SystemExit):
                     app.choose_network(args())
 
+    def test_starts_without_looking_up_its_name(self):
+        with patch("socket.getfqdn", side_effect=AssertionError("looked up")):
+            app.make_server(self.page, 0).server_close()
+
     def test_open_reuses_server(self):
         first = self.cli("open", self.page).stdout
         pids = subprocess.run(["pgrep", "-f", f"serve {self.page} --network local --idle-exit"],
