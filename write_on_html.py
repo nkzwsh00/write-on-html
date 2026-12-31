@@ -37,10 +37,16 @@ NETWORKS = ("local", "tailscale")
 # Thread status: draft (not sent) -> sent -> seen (the agent has it) -> done
 
 
+def make_data_folder():
+    """Comments are instructions to an agent, so no other user may read or write them."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    DATA.chmod(0o700)
+
+
 @contextmanager
 def store(write=False):
     """Yield every thread. With write=True, hold the lock and save the changes."""
-    STORE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_data_folder()
     with open(STORE.with_suffix(".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
         data = json.loads(STORE.read_text("utf-8")) if STORE.exists() else {"version": STORE_VERSION, "threads": []}
@@ -305,7 +311,8 @@ def serve(args):
     check_page(page)
     server = make_server(page, args.port or 4700, choose_network(args), 1 if args.port else 50)
     if args.idle_exit:
-        port_file(page).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        make_data_folder()
+        port_file(page).parent.mkdir(exist_ok=True)
         port_file(page).write_text("{}:{}".format(*server.server_address))
 
         def watch():

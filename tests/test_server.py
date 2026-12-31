@@ -160,6 +160,7 @@ class ServerTest(unittest.TestCase):
         with urlopen(first.strip()) as response:
             self.assertIn("overlay.js", response.read().decode())
         self.assertIsNone(app.running(self.page, "tailscale"))
+        self.assertEqual(app.DATA.stat().st_mode & 0o777, 0o700)
 
     def test_round_trip(self):
         thread = self.post(action="add", text="Shorter", anchor={"selector": "p", "quote": "Some text"})[0]

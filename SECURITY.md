@@ -6,6 +6,7 @@
 - With Tailscale, accepts only addresses of devices signed in as the same user as this machine. The list is read from `tailscale status`, at most 60 seconds old. If it cannot be read, or the machine changes owner, nobody gets in. A tagged machine has no owner, so it refuses to start.
 - Checks the `Host` header against DNS rebinding, requires JSON for writes so other websites cannot post, and forbids other websites from embedding pages or loading files.
 - Serves only files inside the page's folder, without hidden files or symlinks that lead to them or outside. Refuses to serve your home folder or anything above it.
+- Keeps comments in a folder only you can open.
 
 ## What it does not do
 
