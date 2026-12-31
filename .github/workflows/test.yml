@@ -8,9 +8,10 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.9" }
+          - { os: ubuntu-24.04, python: "3.9" }  # not built for newer images
           - { os: ubuntu-latest, python: "3.14" }
           - { os: macos-latest, python: "3.14" }
     runs-on: ${{ matrix.os }}
