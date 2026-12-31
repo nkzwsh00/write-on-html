@@ -3,20 +3,20 @@
   const script = document.currentScript;
   const api = new URL(".", script.src).href;
   const loaded = Number(script.dataset.loaded);
-  const page = location.pathname;
+  const page = location.pathname, file = script.dataset.file;
   const T = navigator.language.startsWith("ja") ? {
     draft: "未送信", sent: "送信済み", seen: "対応中", done: "完了",
     comment: "コメント", pick: "コメントする", picking: "場所を選んでください", reload: "更新を表示",
     list: (n) => `一覧 ${n}`, send: (n) => `${n}件を送る`, empty: "コメントはまだありません",
     lost: "場所が見つかりません", answered: "返信あり", placeholder: "Ctrl+Enter で追加",
-    offline: "サーバーにつながりません", unsaved: "保存できませんでした。もう一度試してください。",
+    offline: "サーバーにつながりません", stale: "別のページに替わっています。URL を開き直してください", unsaved: "保存できませんでした。もう一度試してください。",
     add: "追加", cancel: "やめる", reply: "返信", close: "閉じる", finish: "完了", remove: "削除", me: "自分", agent: "エージェント",
   } : {
     draft: "Not sent", sent: "Sent", seen: "In progress", done: "Done",
     comment: "Comment", pick: "Comment", picking: "Pick a spot", reload: "Show update",
     list: (n) => `List ${n}`, send: (n) => `Send ${n}`, empty: "No comments yet",
     lost: "place not found", answered: "replied", placeholder: "Ctrl+Enter to add",
-    offline: "Cannot reach the server", unsaved: "Could not save. Please try again.",
+    offline: "Cannot reach the server", stale: "This tab is out of date. Open the URL again", unsaved: "Could not save. Please try again.",
     add: "Add", cancel: "Cancel", reply: "Reply", close: "Close", finish: "Done", remove: "Delete", me: "You", agent: "Agent",
   };
 
@@ -87,7 +87,9 @@
   const box = h("div", { className: "box", hidden: true });
   const pickButton = h("button", { className: "pick", onclick: () => setPicking(!picking) });
   const listButton = h("button", { onclick: () => { list.hidden = !list.hidden; renderList(); } });
-  const sendButton = h("button", { className: "main", onclick: () => post({ action: "send" }).catch(fail) });
+  const sendButton = h("button", { className: "main", onclick: () => {
+    post({ action: "send", shown: Object.fromEntries(threads.filter(unsent).map((t) => [t.id, t.messages.length])) }).catch(fail);
+  } });
   const reloadButton = h("button", { textContent: T.reload, hidden: true, onclick: () => location.reload() });
   const error = h("span", { className: "error", hidden: true });
   const bar = h("div", { className: "bar" }, error, reloadButton, pickButton, listButton, sendButton);
@@ -129,8 +131,11 @@
   // ---- Server ----
   let version = 0;
   const receive = async (response) => {
-    if (!response.ok) throw new Error((await response.text()) || response.status);
-    return response.json();
+    const state = response.ok && await response.json();
+    // Another project may be using this port now.
+    if (response.status === 409 || response.status === 404 || (state && state.file !== file)) throw new Error("stale");
+    if (!state) throw new Error(response.status);
+    return state;
   };
   const accept = (state) => {
     error.hidden = true;
@@ -139,12 +144,15 @@
     const changed = JSON.stringify(threads) !== JSON.stringify(state.threads);
     threads = state.threads;
     if (changed) render();
-    else if (open().some((t) => !targets.get(t.id)?.el.isConnected)) locate();
+    else if (open().some((t) => {
+      const target = targets.get(t.id);
+      return !target?.el.isConnected || target.range?.collapsed; // the page may have redrawn itself
+    })) locate();
   };
   async function post(body) {
     version++;
     const state = await receive(await fetch(api, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page, ...body }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page, file, ...body }),
     }));
     version++;
     accept(state);
@@ -154,17 +162,17 @@
     try {
       const state = await receive(await fetch(`${api}state?page=${encodeURIComponent(page)}`));
       if (before === version) accept(state); // drop an answer that crossed with an action
-    } catch { fail(); }
+    } catch (e) { fail(e); }
     setTimeout(poll, 2000);
   }
-  function fail() {
-    error.textContent = T.offline;
+  function fail(e) {
+    error.textContent = e?.message === "stale" ? T.stale : T.offline;
     error.hidden = false;
     showBar();
   }
 
   // ---- Remembering and finding places ----
-  const squash = (text, max) => (text || "").replace(/\s+/g, " ").trim().slice(0, max);
+  const squash = (text, max) => [...(text || "").replace(/\s+/g, " ").trim()].slice(0, max).join(""); // whole characters
 
   function pageText() {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, (n) =>
@@ -217,6 +225,8 @@
   }
 
   function find(anchor, index) {
+    let el = null;
+    try { el = document.querySelector(anchor.selector); } catch {}
     if (anchor.quote) {
       const { text, nodes } = index();
       const common = (a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return i; };
@@ -225,7 +235,8 @@
       for (let at = text.indexOf(anchor.quote); at >= 0; at = text.indexOf(anchor.quote, at + 1)) {
         const end = at + anchor.quote.length;
         const score = common(back(anchor.before), back(text.slice(Math.max(0, at - 40), at))) +
-          common(anchor.after, text.slice(end, end + 40));
+          common(anchor.after, text.slice(end, end + 40)) +
+          (el?.contains(nodes.findLast((n) => n.start <= at).node) ? 0.5 : 0); // same text twice: keep to the element
         if (score > bestScore) [best, bestScore] = [at, score];
       }
       if (best >= 0) {
@@ -237,8 +248,6 @@
         return { el: first.node.parentElement, range };
       }
     }
-    let el = null;
-    try { el = document.querySelector(anchor.selector); } catch {}
     const textOf = (e) => squash(e.innerText ?? e.textContent, 160);
     if (anchor.text && !anchor.quote && (!el || textOf(el) !== anchor.text)) {
       // If elements moved, look for the one of the same kind with the same text.
@@ -250,6 +259,8 @@
   }
 
   const open = () => threads.filter((t) => t.status !== "done");
+  const unsent = (t) => t.status === "draft" || t.messages.some((m) => m.draft);
+  const statusOf = (t) => T[unsent(t) ? "draft" : t.status];
 
   function locate() {
     let cached;
@@ -285,7 +296,7 @@
 
   function render() {
     locate();
-    const drafts = threads.filter((t) => t.status === "draft").length;
+    const drafts = threads.filter(unsent).length;
     listButton.textContent = T.list(open().length);
     listButton.hidden = !threads.length;
     sendButton.textContent = T.send(drafts);
@@ -324,7 +335,7 @@
           targets.get(t.id)?.el.scrollIntoView({ block: "center" });
           showThread(t.id);
         }, away ? 100 : 0);
-      } }, h("div", { className: "meta", textContent: `${threads.indexOf(t) + 1} · ${T[t.status]}${answered}${lost}` }),
+      } }, h("div", { className: "meta", textContent: `${threads.indexOf(t) + 1} · ${statusOf(t)}${answered}${lost}` }),
       h("div", { className: "clip", textContent: t.messages[0].text }));
     }));
     if (!threads.length) list.append(h("div", { className: "item meta", textContent: T.empty }));
@@ -349,13 +360,17 @@
     closeCard();
     addButton.hidden = true;
     const el = h("div", { className: "card" }, ...children);
-    card = { el, id };
+    card = { el, id, point };
     root.append(el);
+    fitCard();
+    el.querySelector("textarea")?.focus({ preventScroll: true });
+  }
+  function fitCard() {
+    const { el, point } = card;
     const x = Math.min(point.x + 8, innerWidth - el.offsetWidth - 8);
     const y = Math.min(point.y + 8, innerHeight - el.offsetHeight - 72);
     el.style.left = `${Math.max(8, x)}px`;
     el.style.top = `${Math.max(8, y)}px`;
-    el.querySelector("textarea")?.focus({ preventScroll: true });
   }
   function closeCard() {
     card?.el.remove();
@@ -370,13 +385,13 @@
     const button = h("button", { className: "main", textContent: label });
     const run = async () => {
       if (!input.value.trim() || button.disabled) return;
-      button.disabled = true;
+      button.disabled = input.readOnly = true; // nothing typed while saving can get lost
       try {
         await submit(input.value);
         input.value = "";
         note.textContent = "";
       } catch { note.textContent = T.unsaved; }
-      button.disabled = false;
+      button.disabled = input.readOnly = false;
     };
     button.onclick = run;
     input.onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) run(); };
@@ -387,7 +402,11 @@
     setPicking(false);
     const anchor = describe(el, range, point);
     openCard(point, null,
-      ...form(T.add, async (text) => { await post({ action: "add", anchor, text }); closeCard(); },
+      ...form(T.add, async (text) => {
+        const mine = card;
+        await post({ action: "add", anchor, text });
+        if (card === mine) closeCard();
+      },
         h("button", { textContent: T.cancel, onclick: closeCard })));
     outline(range ?? el);
   }
@@ -399,16 +418,18 @@
     openCard(point, id, h("div", { className: "msgs" }),
       ...form(T.reply, (text) => post({ action: "reply", id, text }),
         h("button", { textContent: T.close, onclick: closeCard }),
-        h("button", { textContent: T.finish, hidden: thread.status === "done", onclick: act("done") }),
+        h("button", { className: "finish", textContent: T.finish, onclick: act("done") }),
         h("button", { textContent: T.remove, onclick: act("delete") })));
     fillMessages(thread);
   }
   function fillMessages(thread) {
     const box = card.el.querySelector(".msgs");
     box.replaceChildren(
-      h("div", { className: "meta", textContent: T[thread.status] }),
+      h("div", { className: "meta", textContent: statusOf(thread) }),
       ...thread.messages.map((m) => h("div", { className: "msg" },
         h("div", { className: "meta", textContent: m.by === "user" ? T.me : T.agent }), m.text)));
+    card.el.querySelector(".finish").hidden = thread.status === "done";
+    fitCard();
     box.scrollTop = box.scrollHeight;
   }
 
@@ -422,7 +443,7 @@
   function setPicking(on) {
     picking = on;
     showBar();
-    if (on) { closeCard(); list.hidden = true; addButton.hidden = true; }
+    if (on) { closeCard(); list.hidden = true; addButton.hidden = true; getSelection().removeAllRanges(); }
     box.hidden = true;
   }
   const selected = () => {

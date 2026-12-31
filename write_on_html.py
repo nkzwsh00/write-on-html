@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import hashlib
+import html
 import json
 import mimetypes
 import os
@@ -20,9 +21,8 @@ from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import urlopen
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SCRIPT = Path(__file__).resolve()
-OVERLAY = SCRIPT.with_suffix(".js")
 DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "write-on-html"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "write-on-html/config.json"
 STORE = DATA / "comments.json"
@@ -35,6 +35,7 @@ IDLE_HOURS = 12  # a server started by `open` exits once no tab has looked at it
 NETWORKS = ("local", "tailscale")
 
 # Thread status: draft (not sent) -> sent -> seen (the agent has it) -> done
+# A reply added to a sent or seen thread is marked "draft" by itself, so what was sent stays sent.
 
 
 def make_data_folder():
@@ -68,15 +69,33 @@ def under(thread, target):
     return page == target or target in page.parents
 
 
+def unsent(thread):
+    return thread["status"] == "draft" or any(m.get("draft") for m in thread["messages"])
+
+
 # ---- Browser side ----
+
+def clean(value):
+    """Half of a cut emoji cannot be stored as UTF-8."""
+    return str(value or "").encode("utf-8", "replace").decode()
+
+
+def clean_anchor(anchor):
+    texts = ("selector", "tag", "text", "heading", "viewport", "hash", "quote", "before", "after")
+    return {**{k: clean(anchor.get(k)) for k in texts},
+            **{k: min(1.0, max(0.0, float(anchor.get(k) or 0))) for k in ("x", "y")}}
+
 
 def apply(threads, page, body):
     """Apply one action from the page."""
-    action, text = body.get("action"), str(body.get("text") or "").strip()
+    action, text = body.get("action"), clean(body.get("text")).strip()
     if action == "send":
+        # Only what the user saw when pressing the button: {id: number of messages}.
         for t in threads:
-            if t["page"] == page and t["status"] == "draft":
+            if t["page"] == page and unsent(t) and body["shown"].get(t["id"]) == len(t["messages"]):
                 t["status"] = "sent"
+                for m in t["messages"]:
+                    m.pop("draft", None)
         return
     if action == "add":
         if not text or not isinstance(body.get("anchor"), dict):
@@ -85,16 +104,21 @@ def apply(threads, page, body):
         while (new_id := secrets.token_hex(3)) in used:
             pass
         threads.append({"id": new_id, "page": page, "status": "draft",
-                        "anchor": body["anchor"], "messages": [message("user", text)]})
+                        "anchor": clean_anchor(body["anchor"]), "messages": [message("user", text)]})
         return
     thread = next((t for t in threads if t["id"] == body.get("id") and t["page"] == page), None)
     if not thread:
         raise ValueError("no such comment")
     if action == "reply" and text:
         thread["messages"].append(message("user", text))
-        thread["status"] = "draft"
+        if thread["status"] in ("sent", "seen"):
+            thread["messages"][-1]["draft"] = True
+        else:
+            thread["status"] = "draft"
     elif action == "done":
         thread["status"] = "done"
+        for m in thread["messages"]:
+            m.pop("draft", None)
     elif action == "delete":
         threads.remove(thread)
     else:
@@ -129,7 +153,7 @@ class Network:
     def __init__(self, mode):
         self.owner, self.ip = None, "127.0.0.1"
         self.names, self.clients = {"127.0.0.1", "localhost"}, {"127.0.0.1"}
-        self.checked = time.monotonic()
+        self.checked, self.lock = time.monotonic(), threading.Lock()
         if mode == "tailscale":
             try:
                 self.owner, self.ip, self.names, self.clients = tailscale_status()
@@ -138,27 +162,30 @@ class Network:
 
     def refresh(self):
         """Read the device list again. If it cannot be confirmed, let nobody in."""
-        self.checked = time.monotonic()
         try:
             owner, _, _, clients = tailscale_status()
         except ValueError:
             owner = None
         self.clients = clients if owner == self.owner else set()
+        self.checked = time.monotonic()
 
     def allows(self, client, host):
-        age = time.monotonic() - self.checked
-        if self.owner and (age > 60 or (client not in self.clients and age > 5)):
-            self.refresh()
+        with self.lock:  # nobody gets in on the old list while a new one is being read
+            age = time.monotonic() - self.checked
+            if self.owner and (age > 60 or (client not in self.clients and age > 5)):
+                self.refresh()
+            known = client in self.clients
         # Checking Host stops other websites from reaching us through DNS rebinding.
         try:
             name = (urlsplit("//" + (host or "")).hostname or "").rstrip(".")
         except ValueError:
             return False
-        return client in self.clients and name in self.names
+        return known and name in self.names
 
 
 class Handler(BaseHTTPRequestHandler):
     root: Path
+    overlay: bytes
     served: set
     last_seen: float
     network: Network
@@ -189,10 +216,22 @@ class Handler(BaseHTTPRequestHandler):
         path = (self.root / relative).resolve()
         if path.is_dir():
             path = (path / "index.html").resolve()
-        if not path.is_file() or not path.is_relative_to(self.root):
+        if not path.is_file() or not path.is_relative_to(self.root) or path.is_relative_to(DATA.resolve()):
             return None
         # A symlink must not lead to a hidden file either.
         return None if any(p.startswith(".") for p in path.relative_to(self.root).parts) else path
+
+    def open(self, url_path):
+        """Return the path and the open file, or None. The file is checked again once open,
+        because it may have been swapped for a link to somewhere else in between."""
+        path = self.resolve(url_path)
+        if path:
+            file = path.open("rb")
+            now = self.resolve(url_path)
+            if now and os.path.samestat(os.fstat(file.fileno()), now.stat()):
+                return path, file
+            file.close()
+        return None
 
     def page(self, url_path):
         path = self.resolve(url_path)
@@ -207,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                 newest = max(newest, path.stat().st_mtime)
             except OSError:
                 pass
-        body = json.dumps({"file": page, "threads": mine, "newest": newest}, ensure_ascii=False).encode()
+        body = json.dumps({"file": quote(page), "threads": mine, "newest": newest}, ensure_ascii=False).encode()
         self.reply(200, body, "application/json")
 
     def do_GET(self):
@@ -216,21 +255,30 @@ class Handler(BaseHTTPRequestHandler):
         type(self).last_seen = time.monotonic()
         url = urlsplit(self.path)
         if url.path == PREFIX + "overlay.js":
-            return self.reply(200, OVERLAY.read_bytes(), "text/javascript; charset=utf-8")
+            return self.reply(200, self.overlay, "text/javascript; charset=utf-8")
         if url.path == PREFIX + "state":
             page = self.page(parse_qs(url.query).get("page", [""])[0])
             return self.state(page) if page else self.reply(404)
-        path = self.resolve(url.path)
-        if not path:
+        try:
+            found = self.open(url.path)
+        except OSError:
+            found = None
+        if not found:
             return self.reply(404, b"Not found")
+        path, file = found
+        with file:
+            self.send_file(path, file)
+
+    def send_file(self, path, file):
         if path.suffix.lower() in WATCHED:
             self.served.add(path)
         if path.suffix.lower() in HTML:
             loaded = time.time()
-            data = path.read_bytes()
-            tag = f'<script src="{PREFIX}overlay.js" data-loaded="{loaded}"></script>'.encode()
-            at = data.lower().rfind(b"</body>")
-            data = data + tag if at < 0 else data[:at] + tag + data[at:]
+            # A full URL, so that <base> in the page cannot point it at another server. The host is
+            # already checked. At the very end, so that it cannot land inside a comment.
+            src = html.escape(f"http://{self.headers['Host']}{PREFIX}overlay.js")
+            name = html.escape(quote(str(path)))
+            data = file.read() + f'<script src="{src}" data-loaded="{loaded}" data-file="{name}"></script>'.encode()
             try:
                 data.decode("utf-8")
                 kind = "text/html; charset=utf-8"
@@ -240,10 +288,9 @@ class Handler(BaseHTTPRequestHandler):
         kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         if kind.startswith("text/") or kind == "application/json":
             kind += "; charset=utf-8"
-        with path.open("rb") as file:
-            self.head(200, kind, os.fstat(file.fileno()).st_size)
-            if self.command != "HEAD":
-                shutil.copyfileobj(file, self.wfile)
+        self.head(200, kind, os.fstat(file.fileno()).st_size)
+        if self.command != "HEAD":
+            shutil.copyfileobj(file, self.wfile)
 
     do_HEAD = do_GET
 
@@ -260,6 +307,9 @@ class Handler(BaseHTTPRequestHandler):
             page = self.page(body["page"])
             if not page:
                 return self.reply(404)
+            # A tab left open from another project that used the same port.
+            if body["file"] != quote(page):
+                return self.reply(409)
             with store(write=True) as threads:
                 apply(threads, page, body)
         except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -277,6 +327,7 @@ class Server(ThreadingHTTPServer):
 def make_server(page, port, network="local", tries=1):
     net = Network(network)
     handler = type("PageHandler", (Handler,), {"root": page.parent, "served": set(), "network": net,
+                                               "overlay": SCRIPT.with_suffix(".js").read_bytes(),
                                                "last_seen": time.monotonic()})
     for candidate in range(port, port + tries):
         try:
@@ -289,7 +340,10 @@ def make_server(page, port, network="local", tries=1):
 def check_page(page):
     if not page.is_file() or page.suffix.lower() not in HTML:
         raise SystemExit("give the path of an HTML file")
-    if Path.home().is_relative_to(page.parent):
+    if page.name.startswith("."):
+        raise SystemExit("files starting with . are never served; rename the page")
+    home = Path.home().resolve()
+    if any(folder.samefile(page.parent) for folder in (home, *home.parents)):
         raise SystemExit("this would expose your whole home folder; put the page in a folder of its own")
 
 
@@ -313,11 +367,19 @@ def serve(args):
     if args.idle_exit:
         make_data_folder()
         port_file(page).parent.mkdir(exist_ok=True)
-        port_file(page).write_text("{}:{}".format(*server.server_address))
+        address = "{}:{}".format(*server.server_address)
+        port_file(page).write_text(address)
+
+        def current():
+            try:
+                return port_file(page).read_text() == address
+            except OSError:
+                return False
 
         def watch():
-            while time.monotonic() - server.RequestHandlerClass.last_seen < IDLE_HOURS * 3600:
-                time.sleep(60)
+            # Also stop when `open` has replaced this server, for example on another network.
+            while current() and time.monotonic() - server.RequestHandlerClass.last_seen < IDLE_HOURS * 3600:
+                time.sleep(2)
             server.shutdown()
         threading.Thread(target=watch, daemon=True).start()
     print("http://{}:{}/{}".format(*server.server_address, quote(page.name)))
@@ -338,8 +400,8 @@ def running(page, network):
         address = port_file(page).read_text()
         if address.startswith("127.") != (network == "local"):
             return None
-        with urlopen(f"http://{address}{PREFIX}state?page=/{quote(page.name)}", timeout=2) as response:
-            return address if json.load(response).get("file") == str(page) else None
+        with urlopen(f"http://{address}{PREFIX}state?page={quote('/' + quote(page.name), safe='')}", timeout=2) as response:
+            return address if json.load(response).get("file") == quote(str(page)) else None
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -348,33 +410,41 @@ def open_page(args):
     page = args.page
     check_page(page)
     network = choose_network(args)
-    address = running(page, network)
-    if not address:
-        Network(network)  # report Tailscale problems here; the server's own output is discarded
-        command = [sys.executable, str(SCRIPT), "serve", str(page), "--network", network, "--idle-exit"]
-        # Tabs left open keep working if the port is the same as before. Otherwise take a free one.
-        try:
-            attempts = [["--port", port_file(page).read_text().rpartition(":")[2]], []]
-        except OSError:
-            attempts = [[]]
-        for extra in attempts:
-            process = subprocess.Popen(command + extra, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, start_new_session=True)
-            deadline = time.monotonic() + 10
-            while not (address := running(page, network)) and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.1)
-            if address:
-                break
-        else:
-            raise SystemExit("the server did not start")
+    make_data_folder()
+    port_file(page).parent.mkdir(exist_ok=True)
+    with open(port_file(page).with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two agents opening the same page share one server
+        address = running(page, network) or start(page, network)
     print(f"http://{address}/{quote(page.name)}")
+
+
+def start(page, network):
+    Network(network)  # report Tailscale problems here; the server's own output is discarded
+    command = [sys.executable, str(SCRIPT), "serve", str(page), "--network", network, "--idle-exit"]
+    # Tabs left open keep working if the port is the same as before. Otherwise take a free one.
+    try:
+        attempts = [["--port", port_file(page).read_text().rpartition(":")[2]], []]
+    except OSError:
+        attempts = [[]]
+    for extra in attempts:
+        process = subprocess.Popen(command + extra, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + 10
+        while process.poll() is None and time.monotonic() < deadline:
+            if address := running(page, network):
+                return address
+            time.sleep(0.1)
+        process.kill()
+        process.wait()
+    raise SystemExit("the server did not start")
 
 
 # ---- Agent side ----
 
 def show(thread):
     a = thread["anchor"]
-    lines = [f"## {thread['id']}  [{thread['status']}]  {thread['page']}"]
+    page = thread["page"] if thread["page"].isprintable() else repr(thread["page"])
+    lines = [f"## {thread['id']}  [{thread['status']}]  {page}"]
     for label, key in (("Selected text", "quote"), ("Heading", "heading"), ("Element", "tag"),
                        ("Element text", "text"), ("URL hash", "hash"), ("Selector", "selector"),
                        ("Viewport", "viewport")):
@@ -384,11 +454,14 @@ def show(thread):
     if not a.get("quote") and "x" in a:
         lines.append(f"Position in element: {a['x']:.0%} from left, {a['y']:.0%} from top")
     for m in thread["messages"]:
-        lines.append(f"{'User' if m['by'] == 'user' else 'Agent'}: {m['text']}")
+        # Indented, so that no line inside a message can pass for a new one.
+        text = "\n  ".join(m["text"].splitlines())
+        lines.append(f"{'User' if m['by'] == 'user' else 'Agent'}: {text}")
     return "\n".join(lines)
 
 
 def output(threads, as_json):
+    threads = [{**t, "messages": [m for m in t["messages"] if not m.get("draft")]} for t in threads]
     if as_json:
         print(json.dumps(threads, ensure_ascii=False, indent=1))
     else:
@@ -412,9 +485,11 @@ def wait(args):
             continue
         with store(write=True) as threads:
             found = ready(threads)  # another `wait` may have taken them in between
+            if found:
+                output(found, args.json)
+                sys.stdout.flush()  # if this fails, the comments stay unread
             for t in found:
                 t["status"] = "seen"
-    output(found, args.json)
     if not args.json:
         print('\nWhen fixed: write-on-html done ID "what you changed"'
               '\nTo ask or explain: write-on-html reply ID "message"'
@@ -430,7 +505,7 @@ def answer(args):
             thread["messages"].append(message("agent", args.text))
         # Keep the thread open if the user wrote more while the agent was working.
         if args.command == "done":
-            if thread["status"] in ("draft", "sent"):
+            if unsent(thread) or thread["status"] == "sent":
                 print("The user has replied since, so the comment stays open; your message was added")
             else:
                 thread["status"] = "done"

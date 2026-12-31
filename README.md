@@ -59,8 +59,8 @@ See [SECURITY.md](SECURITY.md) for what is and is not protected.
 
 - Everything in the page's folder can be read at the URL, except names starting with `.`.
 - Comments are kept in `~/.local/share/write-on-html/comments.json` by the file's absolute path. Moving or renaming the file leaves them behind.
-- You cannot comment inside an iframe or a `showModal` dialog, or on a page whose CSP forbids scripts.
-- The server exits after 12 hours without a visitor.
+- You cannot comment inside an iframe or a `showModal` dialog, or on a page whose CSP forbids scripts. Pages must be in UTF-8 or another ASCII-compatible encoding, not UTF-16.
+- A server started by `open` exits after 12 hours without a visitor. `serve` runs until you stop it.
 
 If you want direct editing, Markdown or video, see [human-review](https://github.com/petergyang/human-review). To review with other people, see [fusen](https://github.com/souvikinator/fusen).
 

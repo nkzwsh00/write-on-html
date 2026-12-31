@@ -43,7 +43,7 @@ class BrowserTest(unittest.TestCase):
             patcher = patch.object(app, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        server = app.make_server(self.file, 0)
+        server = self.server = app.make_server(self.file, 0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -67,7 +67,7 @@ class BrowserTest(unittest.TestCase):
                               capture_output=True, check=True, env=self.env).stdout
 
     def pick(self, page, selector, text):
-        self.button(page, "Comment").click()
+        page.locator(".pick").click()
         page.locator(selector).click()
         page.get_by_role("textbox").fill(text)
         self.button(page, "Add").click()
@@ -131,6 +131,74 @@ class BrowserTest(unittest.TestCase):
             page.reload()
         self.pick(page, "#b", "Shorter")
         expect(self.button(page, "List 1")).to_be_visible()
+
+    def test_same_text_twice_keeps_to_the_chosen_one(self):
+        self.file.write_text("<!doctype html><body>" + "<div><p>%s</p></div>" % ("same words " * 20) * 3)
+        page = self.visit()
+        page.evaluate("""() => { const r = document.createRange(), n = document.querySelectorAll('p')[1].firstChild;
+            r.setStart(n, 110); r.setEnd(n, 120); getSelection().addRange(r); }""")
+        page.locator(".add").click()
+        page.get_by_role("textbox").fill("This one")
+        self.button(page, "Add").click()
+        expect(self.button(page, "Comment 1")).to_be_visible()
+        index = page.evaluate("""() => [...document.querySelectorAll('p')].indexOf(
+            [...CSS.highlights.get('write-on-html')][0].startContainer.parentElement)""")
+        self.assertEqual(index, 1)
+        # The page redraws the same text: the mark comes back.
+        page.evaluate("() => { const p = document.querySelectorAll('p')[1]; p.textContent = p.textContent; }")
+        page.wait_for_function("![...CSS.highlights.get('write-on-html')][0].collapsed", timeout=6000)
+
+    def test_emoji_at_the_cut_can_be_saved(self):
+        self.file.write_text(f"<!doctype html><meta charset=utf-8><body><p id=b>{'x' * 159}😀 end</p>")
+        page = self.visit()
+        self.pick(page, "#b", "Shorter 😀")
+        expect(self.button(page, "Send 1")).to_be_visible()
+
+    def test_long_thread_stays_on_screen(self):
+        self.file.write_text(PAGE.replace("<button", "<button style='position:fixed;bottom:80px'"))
+        page = self.visit()
+        self.pick(page, "body > button", "line\n" * 40)
+        self.button(page, "Comment 1").click()
+        box = self.button(page, "Delete").bounding_box()
+        self.assertLess(box["y"] + box["height"], page.viewport_size["height"])
+
+    def test_old_selection_is_not_mixed_in(self):
+        page = self.visit()
+        page.evaluate("getSelection().selectAllChildren(document.querySelector('#a'))")
+        self.pick(page, "body > button", "Remove")
+        expect(self.button(page, "Send 1")).to_be_visible()
+        with app.store() as threads:
+            self.assertEqual(threads[0]["anchor"]["selector"], "body > button")
+
+    def test_slow_save_loses_nothing(self):
+        page = self.visit()
+        self.pick(page, "#b", "First")
+        self.button(page, "Comment 1").click()
+        page.route("**/__write-on-html/", lambda route: (page.wait_for_timeout(600), route.continue_()))
+        text = page.get_by_role("textbox")
+        text.fill("Second")
+        self.button(page, "Reply").click()
+        self.assertFalse(text.is_editable())
+        expect(text).to_be_editable()
+        expect(text).to_have_value("")
+
+    def test_done_button_follows_the_status(self):
+        page = self.visit()
+        self.pick(page, "#b", "First")
+        self.button(page, "Send 1").click()
+        id = self.cli("wait", self.file).split()[1]
+        self.button(page, "Comment 1").click()
+        expect(self.button(page, "Done")).to_be_visible()
+        self.cli("done", id)
+        expect(self.button(page, "Done")).to_be_hidden()
+
+    def test_tab_of_another_project_stops(self):
+        page = self.visit()
+        other = self.file.parent.parent / "other"
+        other.mkdir()
+        (other / "report.html").write_text(PAGE)
+        self.server.RequestHandlerClass.root = other
+        expect(page.get_by_text("This tab is out of date")).to_be_visible()
 
     def test_japanese(self):
         page = self.visit("ja-JP")
