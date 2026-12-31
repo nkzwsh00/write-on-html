@@ -9,7 +9,7 @@ description: Show the user a local HTML file (report, document, mockup) at a URL
 
 1. **Open.** Run `write-on-html open PAGE`. It prints a URL.
 2. **Wait.** Run `write-on-html wait PAGE` in the background with a long timeout (in Claude Code: `run_in_background`, `timeout` 7200000). It exits when the user presses Send, and prints where each comment is and what it says. You can keep working meanwhile.
-3. **Tell the user.** Always put the URL from step 1 in your reply, exactly as printed, and mention the Comment button at the bottom right. Then end your turn.
+3. **Tell the user.** Always put the URL from step 1 in your reply, exactly as printed, and mention the round ✎ button in the corner. Then end your turn.
 4. **Fix.** Edit the HTML as asked. If it is generated from a script or Markdown, edit that and generate it again.
 5. **Answer.** For each comment run `write-on-html done ID "what you changed"`. To ask something, or to explain why you did not change it, run `write-on-html reply ID "message"`. The page offers a "Show update" button by itself.
 6. Go back to step 2, until the user says they are finished.

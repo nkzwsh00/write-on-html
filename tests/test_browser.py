@@ -1,4 +1,7 @@
-"""Drives the real page. Needs Playwright; set BROWSER_CHANNEL=chrome to use an installed Chrome."""
+"""Drives the real page. Needs Playwright.
+
+BROWSER picks chromium, firefox or webkit; BROWSER_CHANNEL=chrome uses an installed Chrome.
+"""
 import os
 import subprocess
 import sys
@@ -25,7 +28,7 @@ class BrowserTest(unittest.TestCase):
     def setUpClass(cls):
         play = sync_playwright().start()
         cls.addClassCleanup(play.stop)
-        cls.browser = play.chromium.launch(channel=os.environ.get("BROWSER_CHANNEL"))
+        cls.browser = getattr(play, os.environ.get("BROWSER") or "chromium").launch(channel=os.environ.get("BROWSER_CHANNEL"))
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
@@ -111,6 +114,23 @@ class BrowserTest(unittest.TestCase):
         page.reload()
         self.button(page, "List 1").click()
         expect(page.get_by_text("place not found")).to_be_visible()
+
+    def test_bar_is_small_and_moves_out_of_the_way(self):
+        page = self.visit()
+        bar, pick = page.locator(".bar"), self.button(page, "Comment")
+        size = bar.bounding_box()
+        self.assertLessEqual(max(size["width"], size["height"]), 36)
+        pick.hover()
+        page.mouse.down()
+        page.mouse.move(200, 150, steps=5)
+        page.mouse.up()
+        for _ in range(2):  # it stays there after a reload
+            box = bar.bounding_box()
+            self.assertEqual((box["x"], box["y"]), (12, 12))
+            expect(pick).to_have_attribute("aria-pressed", "false")  # dragging is not clicking
+            page.reload()
+        self.pick(page, "#b", "Shorter")
+        expect(self.button(page, "List 1")).to_be_visible()
 
     def test_japanese(self):
         page = self.visit("ja-JP")

@@ -50,11 +50,18 @@
     button.main, button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
     button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .bar, .card, .list, .add { position: fixed; pointer-events: auto; }
-    .bar { right: 16px; bottom: 16px; display: flex; gap: 6px; padding: 6px; }
+    .bar { right: 12px; bottom: 12px; display: flex; gap: 6px; padding: 5px; touch-action: none; }
+    .bar.left, .list.left { left: 12px; right: auto; }
+    .bar.top { top: 12px; bottom: auto; }
+    .list.top { top: 64px; bottom: auto; }
+    .bar.idle { padding: 0; border-radius: 50%; opacity: .6; }
+    .bar.idle:hover, .bar.idle:focus-within { opacity: 1; }
+    .bar.idle button { border: 0; border-radius: 50%; }
+    .pick { min-width: 32px; height: 32px; padding: 0 8px; }
     .bar, .card, .list { background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
       box-shadow: 0 4px 18px #0003; }
     .card { width: min(320px, calc(100vw - 16px)); padding: 12px; }
-    .list { right: 16px; bottom: 72px; width: min(340px, calc(100vw - 32px)); max-height: 60vh;
+    .list { right: 12px; bottom: 64px; width: min(340px, calc(100vw - 32px)); max-height: 60vh;
       overflow: auto; padding: 6px; }
     .item { display: block; width: 100%; text-align: left; white-space: normal; border: 0; padding: 8px; }
     .meta { font-size: 12px; color: var(--sub); }
@@ -78,7 +85,7 @@
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, pageCss];
 
   const box = h("div", { className: "box", hidden: true });
-  const pickButton = h("button", { textContent: T.pick, onclick: () => setPicking(!picking) });
+  const pickButton = h("button", { className: "pick", onclick: () => setPicking(!picking) });
   const listButton = h("button", { onclick: () => { list.hidden = !list.hidden; renderList(); } });
   const sendButton = h("button", { className: "main", onclick: () => post({ action: "send" }).catch(fail) });
   const reloadButton = h("button", { textContent: T.reload, hidden: true, onclick: () => location.reload() });
@@ -88,6 +95,34 @@
   const addButton = h("button", { className: "add main", textContent: T.comment, hidden: true });
   root.append(box, bar, list, addButton);
   document.documentElement.append(host);
+
+  // The bar can be dragged to another corner when it is in the way.
+  const moveTo = (corner) => {
+    for (const el of [bar, list]) for (const side of ["left", "top"]) el.classList.toggle(side, corner.includes(side));
+  };
+  try { moveTo(localStorage.getItem("write-on-html:corner") || ""); } catch {}
+  let drag = null;
+  bar.addEventListener("pointerdown", (e) => { drag = e.button ? null : { x: e.clientX, y: e.clientY, down: true }; });
+  addEventListener("pointermove", (e) => {
+    if (!drag?.down) return;
+    const x = e.clientX - drag.x, y = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(x, y) < 6) return;
+    if (!drag.moved) bar.setPointerCapture(e.pointerId);
+    drag.moved = true;
+    list.hidden = true;
+    bar.style.transform = `translate(${x}px, ${y}px)`;
+  }, true);
+  for (const type of ["pointerup", "pointercancel"]) addEventListener(type, (e) => {
+    if (!drag?.down) return;
+    drag.down = false;
+    bar.style.transform = "";
+    if (!drag.moved || type === "pointercancel") return;
+    const corner = (e.clientX < innerWidth / 2 ? "left " : "") + (e.clientY < innerHeight / 2 ? "top" : "");
+    moveTo(corner);
+    try { localStorage.setItem("write-on-html:corner", corner); } catch {}
+  }, true);
+  bar.addEventListener("click", (e) => { if (drag?.moved) e.stopPropagation(); drag = null; }, true);
+
   // Keep typing away from the page's own shortcuts.
   for (const type of ["keydown", "keyup", "keypress"]) host.addEventListener(type, (e) => e.stopPropagation());
 
@@ -100,6 +135,7 @@
   const accept = (state) => {
     error.hidden = true;
     reloadButton.hidden = state.newest <= loaded;
+    showBar();
     const changed = JSON.stringify(threads) !== JSON.stringify(state.threads);
     threads = state.threads;
     if (changed) render();
@@ -124,6 +160,7 @@
   function fail() {
     error.textContent = T.offline;
     error.hidden = false;
+    showBar();
   }
 
   // ---- Remembering and finding places ----
@@ -236,10 +273,21 @@
   }
 
   // ---- Display ----
+  // With nothing to show, the bar is one small round button.
+  function showBar() {
+    const label = picking ? T.picking : T.pick;
+    pickButton.textContent = picking ? label : "✎";
+    pickButton.title = label;
+    pickButton.setAttribute("aria-label", label);
+    pickButton.setAttribute("aria-pressed", picking);
+    bar.classList.toggle("idle", !picking && !threads.length && reloadButton.hidden && error.hidden);
+  }
+
   function render() {
     locate();
     const drafts = threads.filter((t) => t.status === "draft").length;
     listButton.textContent = T.list(open().length);
+    listButton.hidden = !threads.length;
     sendButton.textContent = T.send(drafts);
     sendButton.hidden = !drafts;
     for (const pin of pins.values()) pin.remove();
@@ -250,6 +298,7 @@
       pins.set(t.id, pin);
       root.insertBefore(pin, bar);
     }
+    showBar();
     renderList();
     if (card?.id) {
       const thread = threads.find((t) => t.id === card.id);
@@ -372,8 +421,7 @@
   // ---- Picking a place ----
   function setPicking(on) {
     picking = on;
-    pickButton.setAttribute("aria-pressed", on);
-    pickButton.textContent = on ? T.picking : T.pick;
+    showBar();
     if (on) { closeCard(); list.hidden = true; addButton.hidden = true; }
     box.hidden = true;
   }

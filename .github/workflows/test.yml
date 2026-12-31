@@ -11,15 +11,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, python: "3.9" }  # not built for newer images
-          - { os: ubuntu-latest, python: "3.14" }
-          - { os: macos-latest, python: "3.14" }
+          - { os: ubuntu-24.04, python: "3.9", browser: firefox }  # not built for newer images
+          - { os: ubuntu-latest, python: "3.14", browser: chromium }
+          - { os: macos-latest, python: "3.14", browser: webkit }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install . playwright && playwright install --with-deps chromium
+      - run: pip install . playwright && playwright install --with-deps ${{ matrix.browser }}
       - run: write-on-html --version
       - run: python -m unittest discover -s tests -v
+        env:
+          BROWSER: ${{ matrix.browser }}

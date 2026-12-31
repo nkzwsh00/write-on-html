@@ -28,7 +28,7 @@ ln -s ~/write-on-html/skills/write-on-html ~/.codex/skills/            # Codex
 
 Ask your agent for a page, or say "I want to comment on this HTML". It replies with a URL.
 
-1. Press **Comment** at the bottom right and click anything on the page, or select some text.
+1. Press the round **✎** button in the corner and click anything on the page, or select some text. If the button is in the way, drag it to another corner.
 2. Write what should change and press **Add**. Add as many as you like.
 3. Press **Send**. Nothing reaches the agent before that.
 
